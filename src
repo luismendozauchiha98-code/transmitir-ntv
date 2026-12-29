@@ -1,0 +1,169 @@
+import jwt from "jsonwebtoken";
+export function requireAdmin(req,res,next) {
+  const token = req.cookies?.admin_token;
+  try {
+    if (!token) throw new Error("missing");
+    req.admin = jwt.verify(token, process.env.JWT_SECRET);
+    next();
+  } catch { res.status(401).json({error:"No autorizado"}); }
+}
+
+import pg from "pg";
+const { Pool } = pg;
+export const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: process.env.DATABASE_URL?.includes("localhost") ? false : { rejectUnauthorized: false }
+});
+export async function initDb() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS streams (
+      id SERIAL PRIMARY KEY,
+      name TEXT NOT NULL,
+      slug TEXT UNIQUE NOT NULL,
+      stream_key_hash TEXT NOT NULL,
+      enabled BOOLEAN NOT NULL DEFAULT TRUE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS viewer_sessions (
+      id UUID PRIMARY KEY,
+      stream_slug TEXT NOT NULL,
+      viewer_id TEXT NOT NULL,
+      user_agent TEXT,
+      ip_hash TEXT,
+      last_seen TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS viewer_sessions_active_idx
+      ON viewer_sessions(stream_slug, last_seen);
+  `);
+}
+
+import express from "express";
+import helmet from "helmet";
+import cookieParser from "cookie-parser";
+import rateLimit from "express-rate-limit";
+import bcrypt from "bcryptjs";
+import jwt from "jsonwebtoken";
+import crypto from "node:crypto";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { v4 as uuidv4 } from "uuid";
+import { pool, initDb } from "./db.js";
+import { requireAdmin } from "./auth.js";
+
+const app = express();
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PORT = process.env.PORT || 3000;
+const slugOk = s => /^[a-z0-9][a-z0-9-]{1, 48}$/i.test(s);
+const sha = s => crypto.createHash("sha256").update(s).digest("hex");
+const clean = s => String(s || "").trim().toLowerCase().replace(/[^a-z0-9-]/g,"-").replace(/-+/g,"-").slice(0,48);
+app.set("trust proxy", 1);
+app.use(helmet({contentSecurityPolicy:false}));
+app.use(express.json({limit:"32kb"}));
+app.use(cookieParser());
+app.use(express.static(path.join(__dirname,"../public")));
+app.use("/api", rateLimit({windowMs:60000,limit:180,standardHeaders:true,legacyHeaders:false}));
+
+app.get("/health", (_req,res)=>res.json({ok:true,service:"streaming-control-panel"}));
+
+app.post("/api/login", async (req,res)=>{
+  const {email,password}=req.body||{};
+  const expected = Buffer.from(String(process.env.ADMIN_PASSWORD || ""));
+  const supplied = Buffer.from(String(password || ""));
+  const passwordOk = expected.length === supplied.length && crypto.timingSafeEqual(expected, supplied);
+  if (!email || email !== process.env.ADMIN_EMAIL || !passwordOk) {
+    return res.status(401).json({error:"Credenciales incorrectas"});
+  }
+  const token=jwt.sign({email},process.env.JWT_SECRET,{expiresIn:"12h"});
+  res.cookie("admin_token",token,{httpOnly:true,secure:true,sameSite:"strict",maxAge:12*60*60*1000});
+  res.json({ok:true});
+});
+app.post("/api/logout",(req,res)=>{res.clearCookie("admin_token");res.json({ok:true});});
+app.get("/api/me",requireAdmin,(req,res)=>res.json({email:req.admin.email}));
+
+// MediaMTX calls this endpoint to authorize publish/read. Configure authMethod: http.
+// For publishing, RTMP password or SRT passphrase is matched to a stream key.
+// Keep this endpoint reachable only by the media server where possible.
+app.post("/api/mtx-auth",async(req,res)=>{
+  try {
+    const {action,path:mediaPath,protocol,user,password}=req.body||{};
+    if (!["publish","read"].includes(action)) return res.sendStatus(401);
+    const slug=clean(mediaPath);
+    const {rows}=await pool.query("SELECT stream_key_hash,enabled FROM streams WHERE slug=$1",[slug]);
+    const stream=rows[0];
+    if (!stream?.enabled) return res.sendStatus(401);
+    if (action==="publish") {
+      const ok=crypto.timingSafeEqual(Buffer.from(stream.stream_key_hash),Buffer.from(sha(String(password||""))));
+      return res.sendStatus(ok?200:401);
+    }
+    // Public playback can be switched to token-based access in a later hardening pass.
+    return res.sendStatus(200);
+  } catch { return res.sendStatus(401); }
+});
+
+app.get("/api/streams",requireAdmin,async(_req,res)=>{
+  const {rows}=await pool.query("SELECT id,name,slug,enabled,created_at FROM streams ORDER BY id DESC");
+  const counts=await activeCounts();
+  res.json(rows.map(s=>({...s,viewers:counts[s.slug]?.sessions||0,uniqueViewers:counts[s.slug]?.unique||0})));
+});
+app.post("/api/streams",requireAdmin,async(req,res)=>{
+  const name=String(req.body?.name||"").trim().slice(0,80);
+  const slug=clean(req.body?.slug||name);
+  if(!name || slug.length<2) return res.status(400).json({error:"Nombre y código de canal requeridos"});
+  const key=crypto.randomBytes(24).toString("base64url");
+  try {
+    const {rows}=await pool.query(
+      "INSERT INTO streams(name,slug,stream_key_hash) VALUES($1,$2,$3) RETURNING id,name,slug,enabled,created_at",
+      [name,slug,sha(key)]);
+    res.status(201).json({...rows[0],streamKey:key,rtmpUrl:`${process.env.MEDIA_MTX_PUBLISH_USER||"source"}:${key}@${process.env.MEDIA_MTX_SRT_HOST||"MEDIA_HOST"}`,note:"Copia la clave ahora: se almacena como hash y no se vuelve a mostrar."});
+  } catch(e) { res.status(409).json({error:"El código de canal ya existe o no se pudo crear"}); }
+});
+app.patch("/api/streams/:id",requireAdmin,async(req,res)=>{
+  const enabled=Boolean(req.body?.enabled);
+  const {rowCount}=await pool.query("UPDATE streams SET enabled=$1 WHERE id=$2",[enabled,req.params.id]);
+  res.json({ok:rowCount>0});
+});
+app.delete("/api/streams/:id",requireAdmin,async(req,res)=>{
+  await pool.query("DELETE FROM streams WHERE id=$1",[req.params.id]);
+  res.json({ok:true});
+});
+
+// Player heartbeat: session = open player tab; viewer_id = random browser identifier.
+// A session is active for 45 seconds. This is an estimate, not proof of a human viewer.
+app.post("/api/viewer/heartbeat",async(req,res)=>{
+  const slug=clean(req.body?.slug), viewerId=String(req.body?.viewerId||"").slice(0,80);
+  if(!slug || !viewerId) return res.sendStatus(400);
+  const {rows}=await pool.query("SELECT enabled FROM streams WHERE slug=$1",[slug]);
+  if(!rows[0]?.enabled) return res.sendStatus(404);
+  const id=String(req.body?.sessionId||"");
+  const sessionId=/^[0-9a-f-]{36}$/i.test(id)?id:uuidv4();
+  const ipHash=sha(String(req.ip||""));
+  await pool.query(`
+    INSERT INTO viewer_sessions(id,stream_slug,viewer_id,user_agent,ip_hash,last_seen)
+    VALUES($1,$2,$3,$4,$5,NOW())
+    ON CONFLICT(id) DO UPDATE SET last_seen=NOW(),user_agent=EXCLUDED.user_agent,ip_hash=EXCLUDED.ip_hash
+  `,[sessionId,slug,viewerId,String(req.headers["user-agent"]||"").slice(0,240),ipHash]);
+  res.json({sessionId,heartbeatSeconds:15});
+});
+async function activeCounts(){
+  await pool.query("DELETE FROM viewer_sessions WHERE last_seen < NOW() - INTERVAL '2 minutes'");
+  const {rows}=await pool.query(`
+    SELECT stream_slug,COUNT(*)::int AS sessions,COUNT(DISTINCT viewer_id)::int AS unique
+    FROM viewer_sessions WHERE last_seen > NOW() - INTERVAL '45 seconds'
+    GROUP BY stream_slug
+  `);
+  return Object.fromEntries(rows.map(r=>[r.stream_slug,{sessions:r.sessions,unique:r.unique}]));
+}
+app.get("/api/stats",requireAdmin,async(_req,res)=>{
+  const counts=await activeCounts();
+  const {rows}=await pool.query("SELECT COUNT(*)::int AS total FROM streams WHERE enabled=true");
+  res.json({channels:rows[0].total,counts,updatedAt:new Date().toISOString()});
+});
+app.get("/player/:slug",async(req,res)=>{
+  const slug=clean(req.params.slug);
+  const {rows}=await pool.query("SELECT name,enabled FROM streams WHERE slug=$1",[slug]);
+  if(!rows[0]?.enabled) return res.status(404).send("Canal no disponible");
+  res.sendFile(path.join(__dirname,"../public/player.html"));
+});
+await initDb();
+app.listen(PORT,()=>console.log(`Control panel listening on ${PORT}`));
