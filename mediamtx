@@ -1,0 +1,23 @@
+# MediaMTX configuration. Run this on a VPS with public TCP/UDP ports.
+logLevel: info
+api: yes
+apiAddress: 127.0.0.1:9997
+metrics: yes
+metricsAddress: 127.0.0.1:9998
+rtmp: yes
+rtmpAddress: :1935
+hls: yes
+hlsAddress: :8888
+hlsVariant: fmp4
+hlsSegmentDuration: 2s
+hlsSegmentCount: 6
+srt: yes
+srtAddress: :8890
+authMethod: http
+authHTTPAddress: https://YOUR-RENDER-SERVICE.onrender.com/api/mtx-auth
+authHTTPExclude:
+  - action: api
+  - action: metrics
+  - action: pprof
+paths:
+  all:
